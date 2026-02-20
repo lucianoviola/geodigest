@@ -7,6 +7,7 @@ import logging
 import os
 from datetime import UTC, date, datetime
 from pathlib import Path
+from types import TracebackType
 
 import psycopg
 from pgvector.psycopg import register_vector
@@ -26,12 +27,35 @@ def get_connection_string() -> str:
 
 
 class ArticleStore:
-    """Manages article persistence in PostgreSQL + pgvector."""
+    """Manages article persistence in PostgreSQL + pgvector.
+
+    Use as a context manager to keep a single DB connection open
+    across multiple operations.
+    """
 
     def __init__(self, conn_string: str | None = None) -> None:
         self._conn_string = conn_string or get_connection_string()
+        self._conn: psycopg.Connection | None = None  # type: ignore[type-arg]
 
-    def _connect(self) -> psycopg.Connection:  # type: ignore[type-arg]
+    def __enter__(self) -> ArticleStore:
+        self._conn = psycopg.connect(self._conn_string, row_factory=dict_row)
+        register_vector(self._conn)
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        if self._conn:
+            self._conn.close()
+            self._conn = None
+
+    def _get_conn(self) -> psycopg.Connection:  # type: ignore[type-arg]
+        """Return the open connection, or create a one-off."""
+        if self._conn and not self._conn.closed:
+            return self._conn
         conn = psycopg.connect(self._conn_string, row_factory=dict_row)
         register_vector(conn)
         return conn
@@ -40,13 +64,15 @@ class ArticleStore:
         """Run the schema SQL to create tables and indexes."""
         schema_path = SQL_DIR / "001_schema.sql"
         sql = schema_path.read_text()
-        with self._connect() as conn:
-            conn.execute(sql)
-            conn.commit()
+        conn = self._get_conn()
+        conn.execute(sql)
+        conn.commit()
         LOGGER.info("Database schema initialized")
 
-    def insert_article(self, article: Article) -> bool:
-        """Insert an article, returning True if inserted, False if duplicate (source_url)."""
+    def insert_articles(self, articles: list[Article]) -> int:
+        """Batch-insert articles, returning number of new rows inserted."""
+        if not articles:
+            return 0
         sql = """
             INSERT INTO articles (
                 source_url, source_name, external_id, title, authors, abstract,
@@ -56,25 +82,40 @@ class ArticleStore:
                 %(authors)s, %(abstract)s, %(published_at)s, %(discovered_at)s
             )
             ON CONFLICT (source_url) DO NOTHING
-            RETURNING id
         """
-        params = {
-            "source_url": article.source_url,
-            "source_name": article.source_name,
-            "external_id": article.external_id,
-            "title": article.title,
-            "authors": article.authors,
-            "abstract": article.abstract,
-            "published_at": article.published_at,
-            "discovered_at": article.discovered_at,
-        }
-        with self._connect() as conn:
-            result = conn.execute(sql, params).fetchone()
-            conn.commit()
-            return result is not None
+        conn = self._get_conn()
+        inserted = 0
+        with conn.cursor() as cur:
+            for article in articles:
+                params = {
+                    "source_url": article.source_url,
+                    "source_name": article.source_name,
+                    "external_id": article.external_id,
+                    "title": article.title,
+                    "authors": article.authors,
+                    "abstract": article.abstract,
+                    "published_at": article.published_at,
+                    "discovered_at": article.discovered_at,
+                }
+                cur.execute(sql, params)
+                inserted += cur.rowcount
+        conn.commit()
+        return inserted
 
-    def get_unprocessed_articles(self) -> list[dict]:
-        """Get articles that haven't been through the AI pipeline yet."""
+    def get_unembedded_articles(self) -> list[dict]:
+        """Get articles that haven't been embedded yet."""
+        sql = """
+            SELECT id, source_url, source_name, external_id, title, authors,
+                   abstract, published_at
+            FROM articles
+            WHERE embedding IS NULL
+            ORDER BY discovered_at DESC
+        """
+        conn = self._get_conn()
+        return list(conn.execute(sql).fetchall())
+
+    def get_unscored_articles(self) -> list[dict]:
+        """Get articles that have embeddings but no relevance score."""
         sql = """
             SELECT id, source_url, source_name, external_id, title, authors,
                    abstract, published_at
@@ -82,8 +123,8 @@ class ArticleStore:
             WHERE relevance_score IS NULL
             ORDER BY discovered_at DESC
         """
-        with self._connect() as conn:
-            return list(conn.execute(sql).fetchall())
+        conn = self._get_conn()
+        return list(conn.execute(sql).fetchall())
 
     def update_relevance(
         self,
@@ -101,18 +142,18 @@ class ArticleStore:
                 processed_at = %(now)s
             WHERE id = %(id)s
         """
-        with self._connect() as conn:
-            conn.execute(
-                sql,
-                {
-                    "id": article_id,
-                    "score": score,
-                    "reasoning": reasoning,
-                    "primary_topic": primary_topic,
-                    "now": datetime.now(UTC),
-                },
-            )
-            conn.commit()
+        conn = self._get_conn()
+        conn.execute(
+            sql,
+            {
+                "id": article_id,
+                "score": score,
+                "reasoning": reasoning,
+                "primary_topic": primary_topic,
+                "now": datetime.now(UTC),
+            },
+        )
+        conn.commit()
 
     def update_embedding(
         self,
@@ -127,23 +168,60 @@ class ArticleStore:
                 topic_scores = %(topic_scores)s
             WHERE id = %(id)s
         """
-        with self._connect() as conn:
-            conn.execute(
-                sql,
-                {
-                    "id": article_id,
-                    "embedding": embedding,
-                    "topic_scores": json.dumps(topic_scores),
-                },
-            )
-            conn.commit()
+        conn = self._get_conn()
+        conn.execute(
+            sql,
+            {
+                "id": article_id,
+                "embedding": embedding,
+                "topic_scores": json.dumps(topic_scores),
+            },
+        )
+        conn.commit()
+
+    def update_embeddings_batch(
+        self,
+        updates: list[tuple[str, list[float], dict[str, float]]],
+    ) -> None:
+        """Batch-update embeddings and topic scores."""
+        sql = """
+            UPDATE articles
+            SET embedding = %(embedding)s,
+                topic_scores = %(topic_scores)s
+            WHERE id = %(id)s
+        """
+        conn = self._get_conn()
+        with conn.cursor() as cur:
+            for article_id, embedding, topic_scores in updates:
+                cur.execute(
+                    sql,
+                    {
+                        "id": article_id,
+                        "embedding": embedding,
+                        "topic_scores": json.dumps(topic_scores),
+                    },
+                )
+        conn.commit()
+
+    def get_unsummarized_articles(self, min_score: int = 6) -> list[dict]:
+        """Get articles that passed filtering but have no summary."""
+        sql = """
+            SELECT id, source_url, source_name, title, authors,
+                   abstract, primary_topic, published_at
+            FROM articles
+            WHERE relevance_score >= %(min_score)s
+              AND summary IS NULL
+            ORDER BY relevance_score DESC
+        """
+        conn = self._get_conn()
+        return list(conn.execute(sql, {"min_score": min_score}).fetchall())
 
     def update_summary(self, article_id: str, summary: str) -> None:
         """Update article with AI-generated summary."""
         sql = "UPDATE articles SET summary = %(summary)s WHERE id = %(id)s"
-        with self._connect() as conn:
-            conn.execute(sql, {"id": article_id, "summary": summary})
-            conn.commit()
+        conn = self._get_conn()
+        conn.execute(sql, {"id": article_id, "summary": summary})
+        conn.commit()
 
     def select_digest(self, target_date: date, limit: int = 15) -> list[dict]:
         """Select top articles for a daily digest by ranking score."""
@@ -168,10 +246,10 @@ class ArticleStore:
             RETURNING id, title, summary, relevance_score, primary_topic,
                       topic_scores, source_url, source_name, published_at
         """
-        with self._connect() as conn:
-            rows = list(conn.execute(sql, {"date": target_date, "limit": limit}).fetchall())
-            conn.commit()
-            return rows
+        conn = self._get_conn()
+        rows = list(conn.execute(sql, {"date": target_date, "limit": limit}).fetchall())
+        conn.commit()
+        return rows
 
     def get_digest(self, target_date: date) -> list[dict]:
         """Get all articles for a specific digest date."""
@@ -188,19 +266,19 @@ class ArticleStore:
                 ) * 10
             ) DESC
         """
-        with self._connect() as conn:
-            return list(conn.execute(sql, {"date": target_date}).fetchall())
+        conn = self._get_conn()
+        return list(conn.execute(sql, {"date": target_date}).fetchall())
 
     def get_existing_urls(self) -> set[str]:
         """Get all existing source URLs for fast dedup checking."""
         sql = "SELECT source_url FROM articles"
-        with self._connect() as conn:
-            rows = conn.execute(sql).fetchall()
-            return {row["source_url"] for row in rows}
+        conn = self._get_conn()
+        rows = conn.execute(sql).fetchall()
+        return {row["source_url"] for row in rows}
 
     def get_existing_external_ids(self) -> set[str]:
         """Get all existing external IDs (arXiv IDs, DOIs) for dedup."""
         sql = "SELECT external_id FROM articles WHERE external_id IS NOT NULL"
-        with self._connect() as conn:
-            rows = conn.execute(sql).fetchall()
-            return {row["external_id"] for row in rows}
+        conn = self._get_conn()
+        rows = conn.execute(sql).fetchall()
+        return {row["external_id"] for row in rows}

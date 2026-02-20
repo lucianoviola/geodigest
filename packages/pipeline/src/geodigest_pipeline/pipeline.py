@@ -17,9 +17,13 @@ from geodigest_pipeline.processing.dedup import deduplicate
 from geodigest_pipeline.processing.embeddings import EmbeddingService
 from geodigest_pipeline.processing.filtering import RelevanceFilter
 from geodigest_pipeline.processing.summarizer import Summarizer
+from geodigest_pipeline.processing.topics import score_against_topics
 from geodigest_pipeline.storage.db import ArticleStore
 
 LOGGER = logging.getLogger(__name__)
+
+EMBED_BATCH_SIZE = 16
+MAX_EMBED_CHARS = 2000
 
 
 @dataclass
@@ -56,10 +60,6 @@ class Pipeline:
 
     def __init__(self, config: PipelineConfig | None = None) -> None:
         self.config = config or PipelineConfig()
-        self.store = ArticleStore()
-        self.embedder = EmbeddingService()
-        self.filter = RelevanceFilter()
-        self.summarizer = Summarizer()
 
     def run(self) -> None:
         """Execute all pipeline stages."""
@@ -70,59 +70,95 @@ class Pipeline:
         articles = self._collect()
         LOGGER.info("Stage 1 (collect): %d raw articles", len(articles))
 
-        # Stage 2: Deduplicate
-        existing_urls = self.store.get_existing_urls()
-        existing_ids = self.store.get_existing_external_ids()
-        articles = deduplicate(articles, existing_urls, existing_ids)
-        LOGGER.info("Stage 2 (dedup): %d unique new articles", len(articles))
+        # Use a single DB connection for all remaining stages
+        with ArticleStore() as store:
+            # Stage 2: Deduplicate
+            existing_urls = store.get_existing_urls()
+            existing_ids = store.get_existing_external_ids()
+            articles = deduplicate(articles, existing_urls, existing_ids)
+            LOGGER.info("Stage 2 (dedup): %d unique new articles", len(articles))
 
-        if not articles:
-            LOGGER.info("No new articles to process. Pipeline complete.")
-            return
+            # Stage 3: Batch-insert raw articles
+            if articles:
+                inserted = store.insert_articles(articles)
+                LOGGER.info("Stage 3 (store): inserted %d articles", inserted)
+            else:
+                LOGGER.info("Stage 3 (store): no new articles to insert")
 
-        # Stage 3: Store raw articles
-        inserted = 0
-        for article in articles:
-            if self.store.insert_article(article):
-                inserted += 1
-        LOGGER.info("Stage 3 (store): inserted %d articles", inserted)
+            # Stage 4: Batch embed + topic score (skip already-embedded)
+            unembedded = store.get_unembedded_articles()
+            if unembedded:
+                LOGGER.info("Stage 4 (embed): processing %d articles", len(unembedded))
+                self._embed_batch(store, unembedded)
+            else:
+                LOGGER.info("Stage 4 (embed): all articles already embedded")
 
-        # Stage 4: Embed + topic score
-        unprocessed = self.store.get_unprocessed_articles()
-        LOGGER.info("Stage 4 (embed): processing %d articles", len(unprocessed))
-        for row in unprocessed:
-            text = f"{row['title']} {row.get('abstract', '') or ''}"
-            embedding, topic_scores = self.embedder.score_article(text)
-            self.store.update_embedding(str(row["id"]), embedding, topic_scores)
+            # Stage 5: Filter with GPT-5 Nano (skip already-scored)
+            unscored = store.get_unscored_articles()
+            if not unscored:
+                LOGGER.info("Stage 5 (filter): all articles already scored, skipping")
+            else:
+                LOGGER.info("Stage 5 (filter): scoring relevance for %d articles...", len(unscored))
+                relevance_filter = RelevanceFilter()
+                for i, row in enumerate(unscored):
+                    result = relevance_filter.score_article(row["title"], row.get("abstract"))
+                    store.update_relevance(
+                        str(row["id"]),
+                        result.score,
+                        result.reasoning,
+                        result.primary_topic,
+                    )
+                    if (i + 1) % 50 == 0:
+                        LOGGER.info("  filtered %d/%d articles...", i + 1, len(unscored))
+                LOGGER.info("Stage 5 done: scored %d articles", len(unscored))
 
-        # Stage 5: Filter with GPT-5 Nano
-        LOGGER.info("Stage 5 (filter): scoring relevance...")
-        for row in unprocessed:
-            result = self.filter.score_article(row["title"], row.get("abstract"))
-            self.store.update_relevance(
-                str(row["id"]),
-                result.score,
-                result.reasoning,
-                result.primary_topic,
-            )
+            # Stage 6: Summarize articles that passed filter but have no summary
+            to_summarize = store.get_unsummarized_articles(self.config.relevance_threshold)
+            if not to_summarize:
+                LOGGER.info("Stage 6 (summarize): no articles need summarization")
+            else:
+                LOGGER.info("Stage 6 (summarize): generating summaries for %d articles...", len(to_summarize))
+                summarizer = Summarizer()
+                for i, row in enumerate(to_summarize):
+                    summary = summarizer.summarize(
+                        row["title"],
+                        row.get("abstract"),
+                        row.get("primary_topic"),
+                    )
+                    store.update_summary(str(row["id"]), summary)
+                    if (i + 1) % 20 == 0:
+                        LOGGER.info("  summarized %d/%d articles...", i + 1, len(to_summarize))
 
-        # Stage 6: Summarize passing articles with GPT-5 Mini
-        LOGGER.info("Stage 6 (summarize): generating summaries...")
-        for row in unprocessed:
-            summary = self.summarizer.summarize(
-                row["title"],
-                row.get("abstract"),
-                row.get("primary_topic"),
-            )
-            self.store.update_summary(str(row["id"]), summary)
-
-        # Stage 7: Select daily digest
-        today = date.today()
-        digest = self.store.select_digest(today, limit=self.config.digest_size)
-        LOGGER.info("Stage 7 (digest): selected %d articles for %s", len(digest), today)
+            # Stage 7: Select daily digest
+            today = date.today()
+            digest = store.select_digest(today, limit=self.config.digest_size)
+            LOGGER.info("Stage 7 (digest): selected %d articles for %s", len(digest), today)
 
         elapsed = (datetime.now(UTC) - start).total_seconds()
         LOGGER.info("Pipeline complete in %.1fs", elapsed)
+
+    def _embed_batch(self, store: ArticleStore, rows: list[dict]) -> None:
+        """Batch-embed articles and update DB."""
+        embedder = EmbeddingService()
+        topic_embeddings = embedder.get_topic_embeddings()
+
+        for batch_start in range(0, len(rows), EMBED_BATCH_SIZE):
+            batch = rows[batch_start : batch_start + EMBED_BATCH_SIZE]
+            texts = [f"{r['title']} {r.get('abstract', '') or ''}"[:MAX_EMBED_CHARS] for r in batch]
+            embeddings = embedder.embed_texts(texts)
+
+            updates: list[tuple[str, list[float], dict[str, float]]] = []
+            for row, emb in zip(batch, embeddings, strict=True):
+                topic_scores = score_against_topics(emb, topic_embeddings)
+                updates.append((str(row["id"]), emb, topic_scores))
+
+            store.update_embeddings_batch(updates)
+            LOGGER.info(
+                "  embedded batch %d-%d of %d",
+                batch_start + 1,
+                min(batch_start + EMBED_BATCH_SIZE, len(rows)),
+                len(rows),
+            )
 
     def _collect(self) -> list[Article]:
         """Run all collectors and combine results."""

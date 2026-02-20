@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 
-from openai import OpenAI
+from openai import OpenAI, RateLimitError
 
 LOGGER = logging.getLogger(__name__)
 
@@ -54,16 +55,24 @@ class Summarizer:
         title: str,
         abstract: str | None = None,
         primary_topic: str | None = None,
+        max_retries: int = 3,
     ) -> str:
-        """Generate a concise summary for an article."""
-        response = self._client.chat.completions.create(
-            model=MODEL,
-            max_tokens=300,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": build_summary_prompt(title, abstract, primary_topic)},
-            ],
-        )
-        text = (response.choices[0].message.content or "").strip()
-        LOGGER.debug("Summarized: %s -> %d chars", title[:40], len(text))
-        return text
+        """Generate a concise summary for an article with retry on rate-limit."""
+        for attempt in range(max_retries):
+            try:
+                response = self._client.chat.completions.create(
+                    model=MODEL,
+                    max_completion_tokens=2048,
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": build_summary_prompt(title, abstract, primary_topic)},
+                    ],
+                )
+                text = (response.choices[0].message.content or "").strip()
+                LOGGER.debug("Summarized: %s -> %d chars", title[:40], len(text))
+                return text
+            except RateLimitError:
+                delay = 2.0 * (2**attempt)
+                LOGGER.warning("Rate limited, retrying in %.1fs...", delay)
+                time.sleep(delay)
+        return ""

@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 
-from openai import OpenAI
+from openai import OpenAI, RateLimitError
 
 from geodigest_pipeline.models import RelevanceResult
 
@@ -61,21 +62,30 @@ class RelevanceFilter:
             raise RuntimeError("OPENAI_API_KEY environment variable is required")
         self._client = OpenAI(api_key=api_key)
 
-    def score_article(self, title: str, abstract: str | None = None) -> RelevanceResult:
-        """Score a single article's relevance."""
-        response = self._client.chat.completions.create(
-            model=MODEL,
-            response_format={"type": "json_object"},
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": build_filter_prompt(title, abstract)},
-            ],
-            max_tokens=256,
-        )
-        text = response.choices[0].message.content or "{}"
-        try:
-            raw = json.loads(text)
-            return parse_filter_response(raw)
-        except (json.JSONDecodeError, KeyError):
-            LOGGER.warning("Failed to parse filter response for: %s", title[:60])
-            return RelevanceResult(score=1, reasoning="Parse error", primary_topic="other")
+    def score_article(
+        self, title: str, abstract: str | None = None, max_retries: int = 3
+    ) -> RelevanceResult:
+        """Score a single article's relevance with retry on rate-limit."""
+        for attempt in range(max_retries):
+            try:
+                response = self._client.chat.completions.create(
+                    model=MODEL,
+                    response_format={"type": "json_object"},
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": build_filter_prompt(title, abstract)},
+                    ],
+                    max_completion_tokens=2048,
+                )
+                text = response.choices[0].message.content or "{}"
+                try:
+                    raw = json.loads(text)
+                    return parse_filter_response(raw)
+                except (json.JSONDecodeError, KeyError):
+                    LOGGER.warning("Failed to parse filter response for: %s", title[:60])
+                    return RelevanceResult(score=1, reasoning="Parse error", primary_topic="other")
+            except RateLimitError:
+                delay = 2.0 * (2**attempt)
+                LOGGER.warning("Rate limited, retrying in %.1fs...", delay)
+                time.sleep(delay)
+        return RelevanceResult(score=1, reasoning="Rate limit exhausted", primary_topic="other")

@@ -5,5 +5,6 @@ __pycache__/
 *.egg-info/
 dist/
 .env
+.env.local
 node_modules/
 .next/
