@@ -42,12 +42,12 @@ A daily AI-curated news digest for geospatial computer vision, foundation models
 │     └───────┬────────┘                                      │
 │             ▼                                               │
 │     ┌────────────────┐                                      │
-│     │ Relevance Filter│  Claude Haiku 4.5 (Batch API)       │
-│     │ Score 1-10      │  Structured output via tool_use     │
+│     │ Relevance Filter│  OpenAI GPT-5 Nano                  │
+│     │ Score 1-10      │  Structured output via JSON mode    │
 │     └───────┬────────┘                                      │
 │             ▼                                               │
 │     ┌────────────────┐                                      │
-│     │ Summarization   │  Claude Sonnet 4.5 (Batch API)      │
+│     │ Summarization   │  OpenAI GPT-5 Mini                  │
 │     └───────┬────────┘                                      │
 │             ▼                                               │
 │     ┌────────────────┐                                      │
@@ -95,8 +95,8 @@ geodigest/
 │   │   │   │   ├── __init__.py
 │   │   │   │   ├── dedup.py       # Deduplication cascade
 │   │   │   │   ├── embeddings.py  # OpenAI embedding generation
-│   │   │   │   ├── filtering.py   # Claude Haiku relevance scoring
-│   │   │   │   ├── summarizer.py  # Claude Sonnet summarization
+│   │   │   │   ├── filtering.py   # GPT-5 Nano relevance scoring
+│   │   │   │   ├── summarizer.py  # GPT-5 Mini summarization
 │   │   │   │   └── topics.py      # Topic anchor definitions + scoring
 │   │   │   ├── storage/
 │   │   │   │   ├── __init__.py
@@ -186,21 +186,21 @@ geodigest/
 - Score against 5 pre-defined topic anchors via cosine similarity
 - Cost: ~$0.12/month
 
-### Stage 2: Filter (Claude Haiku 4.5 Batch API)
+### Stage 2: Filter (OpenAI GPT-5 Nano)
 
-- Model: `claude-haiku-4-5-20251001`
+- Model: `gpt-5-nano`
 - Input: title + abstract
-- Output: structured JSON via tool_use — `{score: 1-10, reasoning: str, primary_topic: str}`
+- Output: structured JSON via response_format — `{score: 1-10, reasoning: str, primary_topic: str}`
 - Threshold: score >= 6 passes to summarization
 - ~200 articles in, ~50-100 pass filter
-- Cost: ~$3/month
+- Cost: ~$0.25/month ($0.05/MTok input, $0.40/MTok output)
 
-### Stage 3: Summarize (Claude Sonnet 4.5 Batch API)
+### Stage 3: Summarize (OpenAI GPT-5 Mini)
 
-- Model: `claude-sonnet-4-5-20250514`
+- Model: `gpt-5-mini`
 - Generate 2-3 sentence "patient" summary: key insight + why it matters
 - Also generate: category tag, reading time estimate
-- Cost: ~$12/month
+- Cost: ~$4.50/month ($0.25/MTok input, $2.00/MTok output)
 
 ### Stage 4: Select for Digest
 
@@ -331,7 +331,6 @@ jobs:
       - run: pip install uv && uv sync
       - name: Run pipeline
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           BUTTONDOWN_API_KEY: ${{ secrets.BUTTONDOWN_API_KEY }}
@@ -345,21 +344,20 @@ Error handling: retry with exponential backoff per stage, critical stage failure
 
 | Component | Choice | Monthly Cost |
 |-----------|--------|-------------|
-| Relevance filtering | Claude Haiku 4.5 Batch | ~$3 |
-| Summarization | Claude Sonnet 4.5 Batch | ~$12 |
+| Relevance filtering | OpenAI GPT-5 Nano | ~$0.25 |
+| Summarization | OpenAI GPT-5 Mini | ~$4.50 |
 | Embeddings | OpenAI text-embedding-3-small | ~$0.12 |
 | Database | Neon PostgreSQL + pgvector | $0 (year 1) |
 | Orchestration | GitHub Actions cron | $0 |
 | Hosting | Vercel (Hobby) | $0 |
 | Newsletter | Buttondown (<100 subs) | $0 |
 | Domain | geodigest.ai (Cloudflare) | ~$5.83 |
-| **Total** | | **~$21/month** |
+| **Total** | | **~$11/month** |
 
 ## Python Dependencies
 
 ```toml
 [project.dependencies]
-anthropic = ">=0.40"
 openai = ">=1.50"
 arxiv = ">=2.1"
 feedparser = ">=6.0"
@@ -379,8 +377,8 @@ dev = ["pytest>=8.0", "mypy>=1.11", "ruff>=0.6"]
 
 | Service | Identifier |
 |---------|-----------|
-| Claude Haiku | `claude-haiku-4-5-20251001` |
-| Claude Sonnet | `claude-sonnet-4-5-20250514` |
+| OpenAI Filtering | `gpt-5-nano` |
+| OpenAI Summarization | `gpt-5-mini` |
 | OpenAI Embeddings | `text-embedding-3-small` |
 | arXiv API | `http://export.arxiv.org/api/query` |
 | HuggingFace Papers | `https://huggingface.co/api/daily_papers` |
