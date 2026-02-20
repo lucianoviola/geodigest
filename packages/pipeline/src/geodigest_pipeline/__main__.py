@@ -11,10 +11,10 @@ def main() -> int:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    logger = logging.getLogger(__name__)
-    logger.info("GeoDigest pipeline starting...")
-    # Pipeline stages will be added in later tasks
-    logger.info("GeoDigest pipeline complete.")
+    from geodigest_pipeline.pipeline import Pipeline
+
+    pipeline = Pipeline()
+    pipeline.run()
     return 0
 
 
